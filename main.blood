@@ -1,0 +1,830 @@
+namespace hello
+
+@derive(Copy, Eq)
+pub enum Msg {
+    SelectMenu { ix: u8 }
+    ToggleFileMenu
+    CloseMenus
+    FileOpen
+    FileSaveReport
+    AdjustBudget { delta: f64 }
+    ResetBudget
+}
+
+@derive(Eq)
+pub struct AppState {
+    active_menu: u8 = 0u8
+    file_menu_open: bool = false
+    selected_file: Option<str> = .None
+    project: Option<MmmProject> = .None
+    report: Option<MmmReport> = .None
+    next_budget: f64 = 0.0
+    status_msg: Option<str> = .None
+    error_msg: Option<str> = .None
+}
+
+fn rerun_model(mut s: AppState, budget: f64) {
+    match s.project {
+        .Some(p) => {
+            try {
+                let rep = fit_and_optimize(p, budget)?
+                s.next_budget = rep.next_budget
+                s.report = .Some(move rep)
+                s.error_msg = .None
+            } catch {
+                e => {
+                    s.error_msg = .Some("Model error: ${std.text.show(e)}")
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+fn load_project_from_path(mut s: AppState, path: str) needs { std.sys.Fs } {
+    try {
+        let content = std.sys.Fs.read_text(path)?
+        let proj = parse_project(content)?
+        let budget = default_next_budget(proj)
+        let rep = fit_and_optimize(proj, budget)?
+        s.selected_file = .Some(path.clone())
+        s.project = .Some(move proj)
+        s.next_budget = rep.next_budget
+        s.report = .Some(move rep)
+        s.status_msg = .Some("Loaded ${path}")
+        s.error_msg = .None
+    } catch {
+        std.sys.IoError { .. } => {
+            s.error_msg = .Some("Could not read file: ${path}")
+        }
+        std.json.Bad { .. } => {
+            s.error_msg = .Some("Invalid JSON in ${path}")
+        }
+        std.Malformed { .. } => {
+            s.error_msg = .Some("Invalid MMM project data in ${path}")
+        }
+    }
+}
+
+fn save_report_to_path(mut s: AppState, path: str) needs { std.sys.Fs } {
+    match s.report {
+        .Some(rep) => {
+            let json = std.json.encode(rep)
+            try {
+                std.sys.write_text(path, json)?
+                s.status_msg = .Some("Saved report to ${path}")
+                s.error_msg = .None
+            } catch {
+                e => {
+                    s.error_msg = .Some("Could not save report: ${std.text.show(e)}")
+                }
+            }
+        }
+        .None => {
+            s.error_msg = .Some("No report to save yet. Open a project JSON first.")
+        }
+    }
+}
+
+fn on(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { ui.desktop.Host, std.sys.Fs } {
+    match move msg {
+        Msg.SelectMenu { ix } => {
+            s.active_menu = ix
+            s.file_menu_open = false
+        }
+        Msg.ToggleFileMenu => s.file_menu_open = !s.file_menu_open
+        Msg.CloseMenus => s.file_menu_open = false
+        Msg.FileOpen => {
+            s.file_menu_open = false
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Open MMM Project JSON")
+                prompt: .Some("Open")
+                allowed_extensions: ["json"]
+            }
+            try {
+                match ui.desktop.open_files(opts)? {
+                    .Some(paths) => {
+                        if !paths.is_empty() {
+                            load_project_from_path(mut s, paths[0].clone())
+                        }
+                    }
+                    .None => {}
+                }
+            } catch {
+                e => {
+                    s.error_msg = .Some("File picker error: ${std.text.show(e)}")
+                }
+            }
+        }
+        Msg.FileSaveReport => {
+            s.file_menu_open = false
+            if s.report.is_none() {
+                s.error_msg = .Some("Open a project JSON before saving a report.")
+                return
+            }
+            let opts = ui.desktop.SaveFileOptions {
+                title: .Some("Save MMM Report JSON")
+                prompt: .Some("Save")
+                default_name: .Some("mmm_report.json")
+                allowed_extensions: ["json"]
+            }
+            try {
+                match ui.desktop.save_file(opts)? {
+                    .Some(path) => {
+                        save_report_to_path(mut s, path)
+                    }
+                    .None => {}
+                }
+            } catch {
+                e => {
+                    s.error_msg = .Some("Save dialog error: ${std.text.show(e)}")
+                }
+            }
+        }
+        Msg.AdjustBudget { delta } => {
+            let next = s.next_budget + delta
+            let clamped = if next < 1000.0 { 1000.0 } else { next }
+            rerun_model(mut s, clamped)
+        }
+        Msg.ResetBudget => {
+            match s.project {
+                .Some(p) => {
+                    let b = default_next_budget(p)
+                    rerun_model(mut s, b)
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+fn menu_item_id(key: str) -> ui.Id {
+    ui.key("window")
+        .child("root")
+        .child("body")
+        .child("layout")
+        .child("sidebar")
+        .child(key)
+}
+
+fn draw_tooltip(mut v: ui.View<Msg>, key: str, label: str, top_pt: f32) {
+    let layer_style = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        pad: ui.Insets { left: 64.0, top: top_pt, right: 0.0, bottom: 0.0, specified: true }
+    })
+
+    let tip_box_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1E222Cu32, 0.98))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x3B4052u32, 1.0))
+        radius: 6.0
+        shadow_blur: 10.0
+        shadow_dy: 3.0
+        shadow_alpha: 0.4
+        fade_enter: true
+        fade_exit: true
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+    })
+
+    let tip_text_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xF0F2F8u32, 1.0))
+        font: ui.Font.sized(12.0, 0u8)
+    })
+
+    v.col(key, ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Start
+        justify: .Start
+        style: layer_style
+    }) { mut v =>
+        v.row("tip_box", ui.Box {
+            w: .Hug
+            h: .Hug
+            style: tip_box_style
+        }) { mut v =>
+            v.text("tip_text", label, tip_text_style)
+        }
+    }
+}
+
+fn draw_file_dropdown(s: AppState, mut v: ui.View<Msg>) {
+    let backdrop_style = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        pad: ui.Insets { left: 76.0, top: 38.0, right: 0.0, bottom: 0.0, specified: true }
+    })
+
+    let menu_card_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1E222Cu32, 0.98))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x3B4052u32, 1.0))
+        radius: 8.0
+        shadow_blur: 14.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.45
+        fade_enter: true
+        fade_exit: true
+        pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0, specified: true }
+    })
+
+    let item_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1E222Cu32, 0.0))
+        hover_bg: .Some(ui.Color.from_rgb(0x334785u32, 1.0))
+        pressed_bg: .Some(ui.Color.from_rgb(0x2A3B6Eu32, 1.0))
+        color: .Some(ui.Color.from_rgb(0xE6E9F2u32, 1.0))
+        hover_color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0))
+        radius: 5.0
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+        font: ui.Font.sized(13.0, 0u8)
+        text_align: .Some(.Left)
+    })
+
+    let item_dim_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1E222Cu32, 0.0))
+        hover_bg: .Some(ui.Color.from_rgb(0x2A2E3Au32, 1.0))
+        color: .Some(ui.Color.from_rgb(0x70778Bu32, 1.0))
+        radius: 5.0
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+        font: ui.Font.sized(13.0, 0u8)
+        text_align: .Some(.Left)
+    })
+
+    v.col("file_menu_overlay", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Start
+        justify: .Start
+        style: backdrop_style
+    }) { mut v =>
+        v.on_click(Msg.CloseMenus)
+        v.col("file_menu_card", ui.Box {
+            w: .Fixed { pt: 180.0 }
+            h: .Hug
+            gap: 2.0
+            style: menu_card_style
+        }) { mut v =>
+            v.button_box("file_open", "Open Project...", .Fill, .Hug, item_style, Msg.FileOpen)
+            let save_st = if s.report.is_some() { item_style } else { item_dim_style }
+            v.button_box("file_save", "Save Report...", .Fill, .Hug, save_st, Msg.FileSaveReport)
+        }
+    }
+}
+
+fn channel_bar_color(ix: u64) -> ui.Color {
+    let m = ix % 4u64
+    if m == 0u64 {
+        ui.Color.from_rgb(0x4E8DF5u32, 1.0)
+    } else if m == 1u64 {
+        ui.Color.from_rgb(0x42C2A8u32, 1.0)
+    } else if m == 2u64 {
+        ui.Color.from_rgb(0x9C72F5u32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xF5A742u32, 1.0)
+    }
+}
+
+fn draw_kpi_card(mut v: ui.View<Msg>, key: str, label: str, value: str, hint: str, accent: ui.Color) {
+    let card_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1B1E27u32, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x2B3040u32, 1.0))
+        radius: 10.0
+        pad: ui.Insets { left: 16.0, top: 14.0, right: 16.0, bottom: 14.0, specified: true }
+    })
+    let lbl_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x8D95AAu32, 1.0))
+        font: ui.Font.sized(12.0, 0u8)
+    })
+    let val_style = v.style(ui.Style {
+        color: .Some(accent)
+        font: ui.Font.sized(22.0, 0u8)
+    })
+    let hint_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x737B91u32, 1.0))
+        font: ui.Font.sized(11.0, 0u8)
+    })
+
+    v.col(key, ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 4.0
+        style: card_style
+    }) { mut v =>
+        v.text("lbl", label, lbl_style)
+        v.text("val", value, val_style)
+        v.text("hint", hint, hint_style)
+    }
+}
+
+fn draw_overview(rep: MmmReport, mut v: ui.View<Msg>) {
+    let heading_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xEEF1F8u32, 1.0))
+        font: ui.Font.sized(22.0, 0u8)
+    })
+    let sub_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x8D95AAu32, 1.0))
+        font: ui.Font.sized(13.0, 0u8)
+    })
+    let panel_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1B1E27u32, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x2B3040u32, 1.0))
+        radius: 10.0
+        pad: ui.Insets { left: 18.0, top: 16.0, right: 18.0, bottom: 16.0, specified: true }
+    })
+    let panel_title_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xDCE1EEu32, 1.0))
+        font: ui.Font.sized(15.0, 0u8)
+    })
+    let ch_name_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xE6E9F2u32, 1.0))
+        font: ui.Font.sized(13.0, 0u8)
+    })
+    let ch_meta_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x9BA2B5u32, 1.0))
+        font: ui.Font.sized(12.0, 0u8)
+    })
+    let track_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x13161Eu32, 1.0))
+        radius: 5.0
+    })
+
+    v.col("overview", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+        v.col("hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("title", "${rep.project_name} — MMM Overview", heading_style)
+            v.text("sub", "${rep.num_periods} periods • ${rep.channels.len()} marketing channels • Adstock + Hill Saturation OLS", sub_style)
+        }
+
+        v.row("kpis", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+            draw_kpi_card(
+                mut v,
+                "kpi_sales",
+                "TOTAL SALES",
+                format_money(rep.currency, rep.total_sales),
+                "Baseline: ${format_pct(rep.baseline_share)}",
+                ui.Color.from_rgb(0xE6E9F2u32, 1.0),
+            )
+            draw_kpi_card(
+                mut v,
+                "kpi_spend",
+                "TOTAL SPEND",
+                format_money(rep.currency, rep.total_spend),
+                "Avg/period: ${format_money(rep.currency, rep.current_budget)}",
+                ui.Color.from_rgb(0x7DA7FFu32, 1.0),
+            )
+            draw_kpi_card(
+                mut v,
+                "kpi_r2",
+                "MODEL FIT (R²)",
+                format_dec2(rep.r_squared),
+                "RMSE: ${format_money(rep.currency, rep.rmse)}",
+                ui.Color.from_rgb(0x42C2A8u32, 1.0),
+            )
+            draw_kpi_card(
+                mut v,
+                "kpi_lift",
+                "OPTIMIZER LIFT",
+                format_signed_money(rep.currency, rep.expected_lift),
+                "${format_pct(rep.expected_lift_pct)} vs current mix",
+                if rep.expected_lift >= 0.0 {
+                    ui.Color.from_rgb(0x52D18Au32, 1.0)
+                } else {
+                    ui.Color.from_rgb(0xF07178u32, 1.0)
+                },
+            )
+        }
+
+        v.col("contrib_panel", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 14.0
+            style: panel_style
+        }) { mut v =>
+            v.text("panel_title", "Channel Sales Contribution", panel_title_style)
+            let max_share = 1.0
+            let k = 0u64
+            while k < rep.channels.len() {
+                if rep.channels[k].contribution_share > max_share {
+                    max_share = rep.channels[k].contribution_share
+                }
+                k = k + 1u64
+            }
+
+            let i = 0u64
+            while i < rep.channels.len() {
+                let ch = rep.channels[i]
+                let bar_pct = if max_share > 0.0 { ch.contribution_share / max_share } else { 0.0 }
+                let bar_w = if bar_pct * 360.0 < 4.0 { 4.0 } else { bar_pct * 360.0 }
+                let fill_style = v.style(ui.Style {
+                    bg: .Some(channel_bar_color(i))
+                    radius: 5.0
+                })
+
+                v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    v.row("meta", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("name", ch.name, ch_name_style)
+                        v.rect("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } })
+                        v.text(
+                            "stats",
+                            "${format_money(rep.currency, ch.contribution)} (${format_pct(ch.contribution_share)})  •  ROI ${format_dec2(ch.roi)}x  •  Spend ${format_pct(ch.spend_share)}",
+                            ch_meta_style,
+                        )
+                    }
+                    v.row("track", ui.Box {
+                        w: .Fixed { pt: 360.0 }
+                        h: .Fixed { pt: 10.0 }
+                        style: track_style
+                    }) { mut v =>
+                        v.rect("bar", ui.Box {
+                            w: .Fixed { pt: bar_w.to_f32() }
+                            h: .Fixed { pt: 10.0 }
+                            style: fill_style
+                        })
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+fn draw_optimizer(rep: MmmReport, mut v: ui.View<Msg>) {
+    let heading_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xEEF1F8u32, 1.0))
+        font: ui.Font.sized(22.0, 0u8)
+    })
+    let sub_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x8D95AAu32, 1.0))
+        font: ui.Font.sized(13.0, 0u8)
+    })
+    let panel_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1B1E27u32, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x2B3040u32, 1.0))
+        radius: 10.0
+        pad: ui.Insets { left: 18.0, top: 16.0, right: 18.0, bottom: 16.0, specified: true }
+    })
+    let btn_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x272C3Bu32, 1.0))
+        hover_bg: .Some(ui.Color.from_rgb(0x353C50u32, 1.0))
+        pressed_bg: .Some(ui.Color.from_rgb(0x414A63u32, 1.0))
+        color: .Some(ui.Color.from_rgb(0xE6E9F2u32, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x3B4258u32, 1.0))
+        radius: 6.0
+        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+        font: ui.Font.sized(13.0, 0u8)
+    })
+    let hdr_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x8D95AAu32, 1.0))
+        font: ui.Font.sized(12.0, 0u8)
+    })
+    let cell_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xE6E9F2u32, 1.0))
+        font: ui.Font.sized(13.0, 0u8)
+    })
+    let pos_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x52D18Au32, 1.0))
+        font: ui.Font.sized(13.0, 0u8)
+    })
+    let neg_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xF07178u32, 1.0))
+        font: ui.Font.sized(13.0, 0u8)
+    })
+    let divider_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x2B3040u32, 1.0))
+    })
+
+    v.col("optimizer", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+        v.col("hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("title", "Next-Period Budget Optimizer", heading_style)
+            v.text("sub", "Exact KKT water-filling allocation maximizing predicted sales under diminishing returns.", sub_style)
+        }
+
+        v.row("controls", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 10.0
+            align: .Center
+            style: panel_style
+        }) { mut v =>
+            v.col("b_info", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("b_lbl", "NEXT PERIOD BUDGET", hdr_style)
+                v.text("b_val", format_money(rep.currency, rep.next_budget), heading_style)
+            }
+            v.rect("sp", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } })
+            v.button_box("b_minus", "- ${rep.currency}5,000", .Hug, .Hug, btn_style, Msg.AdjustBudget { delta: -5000.0 })
+            v.button_box("b_plus", "+ ${rep.currency}5,000", .Hug, .Hug, btn_style, Msg.AdjustBudget { delta: 5000.0 })
+            v.button_box("b_reset", "Reset", .Hug, .Hug, btn_style, Msg.ResetBudget)
+        }
+
+        v.row("opt_kpis", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+            draw_kpi_card(
+                mut v,
+                "ok_cur",
+                "CURRENT EXPECTED SALES",
+                format_money(rep.currency, rep.current_expected_sales),
+                "At avg budget ${format_money(rep.currency, rep.current_budget)}",
+                ui.Color.from_rgb(0xC8D0E4u32, 1.0),
+            )
+            draw_kpi_card(
+                mut v,
+                "ok_opt",
+                "OPTIMAL EXPECTED SALES",
+                format_money(rep.currency, rep.optimal_expected_sales),
+                "At budget ${format_money(rep.currency, rep.next_budget)}",
+                ui.Color.from_rgb(0x7DA7FFu32, 1.0),
+            )
+            draw_kpi_card(
+                mut v,
+                "ok_lift",
+                "EXPECTED LIFT",
+                format_signed_money(rep.currency, rep.expected_lift),
+                "${format_pct(rep.expected_lift_pct)} projected change",
+                if rep.expected_lift >= 0.0 {
+                    ui.Color.from_rgb(0x52D18Au32, 1.0)
+                } else {
+                    ui.Color.from_rgb(0xF07178u32, 1.0)
+                },
+            )
+        }
+
+        v.col("table", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 10.0
+            style: panel_style
+        }) { mut v =>
+            v.row("thead", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.text_box("c1", "CHANNEL", .Fixed { pt: 150.0 }, .Hug, hdr_style)
+                v.text_box("c2", "CURRENT AVG", .Fixed { pt: 120.0 }, .Hug, hdr_style)
+                v.text_box("c3", "OPTIMAL", .Fixed { pt: 120.0 }, .Hug, hdr_style)
+                v.text_box("c4", "REALLOCATE", .Fixed { pt: 120.0 }, .Hug, hdr_style)
+                v.text_box("c5", "SHARE", .Fixed { pt: 80.0 }, .Hug, hdr_style)
+                v.text_box("c6", "ROI", .Fill, .Hug, hdr_style)
+            }
+            v.rect("tdiv", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider_style })
+
+            let i = 0u64
+            while i < rep.channels.len() {
+                let ch = rep.channels[i]
+                let d_style = if ch.delta_spend > 0.5 {
+                    pos_style
+                } else if ch.delta_spend < -0.5 {
+                    neg_style
+                } else {
+                    cell_style
+                }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("c1", ch.name, .Fixed { pt: 150.0 }, .Hug, cell_style)
+                    v.text_box("c2", format_money(rep.currency, ch.avg_spend), .Fixed { pt: 120.0 }, .Hug, cell_style)
+                    v.text_box("c3", format_money(rep.currency, ch.optimal_spend), .Fixed { pt: 120.0 }, .Hug, cell_style)
+                    v.text_box("c4", format_signed_money(rep.currency, ch.delta_spend), .Fixed { pt: 120.0 }, .Hug, d_style)
+                    v.text_box("c5", format_pct(ch.optimal_share), .Fixed { pt: 80.0 }, .Hug, cell_style)
+                    v.text_box("c6", "${format_dec2(ch.roi)}x", .Fill, .Hug, cell_style)
+                }
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+fn draw_empty(mut v: ui.View<Msg>) {
+    let card_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1B1E27u32, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x2B3040u32, 1.0))
+        radius: 12.0
+        pad: ui.Insets { left: 28.0, top: 28.0, right: 28.0, bottom: 28.0, specified: true }
+    })
+    let title_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xEEF1F8u32, 1.0))
+        font: ui.Font.sized(24.0, 0u8)
+    })
+    let body_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x9BA2B5u32, 1.0))
+        font: ui.Font.sized(14.0, 0u8)
+    })
+    let btn_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x3A5BC7u32, 1.0))
+        hover_bg: .Some(ui.Color.from_rgb(0x4668D6u32, 1.0))
+        pressed_bg: .Some(ui.Color.from_rgb(0x2E4BA8u32, 1.0))
+        color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0))
+        radius: 8.0
+        pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 10.0, specified: true }
+        font: ui.Font.sized(14.0, 0u8)
+    })
+
+    v.col("empty", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 14.0
+        align: .Start
+        style: card_style
+    }) { mut v =>
+        v.text("title", "Super Ultra King Marketing", title_style)
+        v.text("desc", "Open-source Marketing Mix Modeling (MMM) for JSON project files. Load your sales and channel spend timeseries to calculate channel contributions and compute the optimal next-period budget allocation.", body_style)
+        v.text("hint", "Try opening sample_mmm.json via File -> Open Project... or the button below.", body_style)
+        v.button_box("open_cta", "Open Project JSON...", .Hug, .Hug, btn_style, Msg.FileOpen)
+    }
+}
+
+fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let root_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x13151Au32, 1.0))
+    })
+
+    let topbar_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1B1D24u32, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x2A2D38u32, 1.0))
+        pad: ui.Insets { left: 76.0, top: 0.0, right: 16.0, bottom: 0.0, specified: true }
+    })
+
+    let menu_trigger_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1B1D24u32, 0.0))
+        hover_bg: .Some(ui.Color.from_rgb(0x2A2E3Au32, 1.0))
+        pressed_bg: .Some(ui.Color.from_rgb(0x34394Au32, 1.0))
+        color: .Some(ui.Color.from_rgb(0xE6E9F2u32, 1.0))
+        radius: 6.0
+        pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+        font: ui.Font.sized(13.0, 0u8)
+    })
+
+    let menu_trigger_open_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x2E3446u32, 1.0))
+        hover_bg: .Some(ui.Color.from_rgb(0x384056u32, 1.0))
+        pressed_bg: .Some(ui.Color.from_rgb(0x2A2F40u32, 1.0))
+        color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0))
+        radius: 6.0
+        pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+        font: ui.Font.sized(13.0, 0u8)
+    })
+
+    let top_status_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x7E869Cu32, 1.0))
+        font: ui.Font.sized(12.0, 0u8)
+    })
+
+    let sidebar_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x181A20u32, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x2A2D38u32, 1.0))
+        pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 12.0, specified: true }
+    })
+
+    let icon_btn_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x181A20u32, 1.0))
+        hover_bg: .Some(ui.Color.from_rgb(0x282C38u32, 1.0))
+        pressed_bg: .Some(ui.Color.from_rgb(0x34394Au32, 1.0))
+        color: .Some(ui.Color.from_rgb(0xAEB4C6u32, 1.0))
+        hover_color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0))
+        radius: 8.0
+        font: ui.Font.sized(18.0, 0u8)
+    })
+
+    let icon_btn_active_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x2B3A67u32, 1.0))
+        hover_bg: .Some(ui.Color.from_rgb(0x35477Cu32, 1.0))
+        pressed_bg: .Some(ui.Color.from_rgb(0x243157u32, 1.0))
+        color: .Some(ui.Color.from_rgb(0xFFFFFFu32, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x4E6CC4u32, 1.0))
+        radius: 8.0
+        font: ui.Font.sized(18.0, 0u8)
+    })
+
+    let content_style = v.style(ui.Style {
+        pad: ui.Insets { left: 24.0, top: 24.0, right: 24.0, bottom: 24.0, specified: true }
+    })
+
+    let err_banner_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x361B20u32, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x803844u32, 1.0))
+        radius: 8.0
+        pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0, specified: true }
+    })
+    let err_text_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xF698A0u32, 1.0))
+        font: ui.Font.sized(13.0, 0u8)
+    })
+
+    let ok_banner_style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x182C26u32, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.from_rgb(0x2C6352u32, 1.0))
+        radius: 8.0
+        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
+    })
+    let ok_text_style = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0x78E0BCu32, 1.0))
+        font: ui.Font.sized(12.0, 0u8)
+    })
+
+    let hover_m1 = !s.file_menu_open && v.hover_within(menu_item_id("menu_1"))
+    let hover_m2 = !s.file_menu_open && v.hover_within(menu_item_id("menu_2"))
+
+    v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("root", ui.Box {
+            w: .Fill
+            h: .Fill
+            style: root_style
+        }) { mut v =>
+            v.row("topbar", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: 40.0 }
+                align: .Center
+                gap: 8.0
+                style: topbar_style
+            }) { mut v =>
+                let file_style = if s.file_menu_open { menu_trigger_open_style } else { menu_trigger_style }
+                v.button_box("menu_file", "File", .Hug, .Hug, file_style, Msg.ToggleFileMenu)
+                v.rect("top_spacer", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } })
+                match s.selected_file {
+                    .Some(p) => v.text("top_file", p, top_status_style)
+                    .None => v.text("top_file", "No project loaded", top_status_style)
+                }
+            }
+
+            v.stack("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.row("layout", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.col("sidebar", ui.Box {
+                        w: .Fixed { pt: 56.0 }
+                        h: .Fill
+                        gap: 8.0
+                        align: .Center
+                        style: sidebar_style
+                    }) { mut v =>
+                        let m1_style = if s.active_menu == 0u8 { icon_btn_active_style } else { icon_btn_style }
+                        let m2_style = if s.active_menu == 1u8 { icon_btn_active_style } else { icon_btn_style }
+                        v.button_box("menu_1", "◈", .Fixed { pt: 40.0 }, .Fixed { pt: 40.0 }, m1_style, Msg.SelectMenu { ix: 0u8 })
+                        v.button_box("menu_2", "⚙", .Fixed { pt: 40.0 }, .Fixed { pt: 40.0 }, m2_style, Msg.SelectMenu { ix: 1u8 })
+                    }
+
+                    v.scroll("content_scroll", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                    }) { mut v =>
+                        v.col("content", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            gap: 14.0
+                            style: content_style
+                        }) { mut v =>
+                            match s.error_msg {
+                                .Some(err) => {
+                                    v.row("err_banner", ui.Box { w: .Fill, h: .Hug, style: err_banner_style }) { mut v =>
+                                        v.text("err_txt", err, err_text_style)
+                                    }
+                                }
+                                .None => {}
+                            }
+                            match s.status_msg {
+                                .Some(st) => {
+                                    v.row("ok_banner", ui.Box { w: .Fill, h: .Hug, style: ok_banner_style }) { mut v =>
+                                        v.text("ok_txt", st, ok_text_style)
+                                    }
+                                }
+                                .None => {}
+                            }
+
+                            match s.report {
+                                .Some(rep) => {
+                                    if s.active_menu == 0u8 {
+                                        draw_overview(rep, mut v)
+                                    } else {
+                                        draw_optimizer(rep, mut v)
+                                    }
+                                }
+                                .None => {
+                                    draw_empty(mut v)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if hover_m1 {
+                    draw_tooltip(mut v, "tip_1", "MMM Overview", 18.0)
+                } else if hover_m2 {
+                    draw_tooltip(mut v, "tip_2", "Budget Optimizer", 66.0)
+                }
+            }
+        }
+
+        if s.file_menu_open {
+            draw_file_dropdown(s, mut v)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host } {
+        ui.app.run("Super Ultra King Marketing", 1040.0, 680.0, AppState {}, draw, |mut s, move msg, mut cmds| {
+            on(mut s, move msg, mut cmds)
+        })
+    }
+}

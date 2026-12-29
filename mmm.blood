@@ -1,0 +1,596 @@
+namespace hello
+
+@derive(std.Json, Eq)
+pub struct ChannelInput {
+    name: str
+    spend: Vec<f64>
+    adstock_rate: f64 = 0.4
+}
+
+@derive(std.Json, Eq)
+pub struct MmmProject {
+    name: str
+    currency: str = "$"
+    next_budget: f64 = 0.0
+    periods: Vec<str>
+    sales: Vec<f64>
+    channels: Vec<ChannelInput>
+}
+
+@derive(std.Json, Eq)
+pub struct ChannelResult {
+    name: str
+    adstock_rate: f64
+    half_saturation: f64
+    beta: f64
+    total_spend: f64
+    avg_spend: f64
+    spend_share: f64
+    contribution: f64
+    contribution_share: f64
+    roi: f64
+    optimal_spend: f64
+    optimal_share: f64
+    delta_spend: f64
+    predicted_sales: f64
+}
+
+@derive(std.Json, Eq)
+pub struct MmmReport {
+    project_name: str
+    currency: str
+    num_periods: u64
+    intercept: f64
+    baseline_total: f64
+    baseline_share: f64
+    total_sales: f64
+    total_spend: f64
+    r_squared: f64
+    rmse: f64
+    current_budget: f64
+    next_budget: f64
+    current_expected_sales: f64
+    optimal_expected_sales: f64
+    expected_lift: f64
+    expected_lift_pct: f64
+    channels: Vec<ChannelResult>
+    predicted_series: Vec<f64>
+}
+
+pub fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+pub fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let g = if x > 1.0 { x } else { 1.0 }
+    let i = 0u64
+    while i < 64u64 {
+        let next = 0.5 * (g + x / g)
+        if abs_f64(next - g) <= 1e-12 * g {
+            return next
+        }
+        g = next
+        i = i + 1u64
+    }
+    g
+}
+
+fn adstock_series(spend: [f64], rate: f64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(spend.len())
+    let prev = 0.0
+    let clamped = if rate < 0.0 { 0.0 } else if rate > 0.95 { 0.95 } else { rate }
+    let i = 0u64
+    while i < spend.len() {
+        let s = if spend[i] < 0.0 { 0.0 } else { spend[i] }
+        let a = s + clamped * prev
+        out.push(a)
+        prev = a
+        i = i + 1u64
+    }
+    out
+}
+
+fn mean_positive(xs: [f64]) -> f64 {
+    let sum = 0.0
+    let count = 0u64
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] > 0.0 {
+            sum = sum + xs[i]
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    if count == 0u64 { 1.0 } else { sum / count.to_f64() }
+}
+
+fn hill_saturate(a: f64, k: f64) -> f64 {
+    if a <= 0.0 || k <= 0.0 {
+        return 0.0
+    }
+    a / (a + k)
+}
+
+/// Solves A * x = b using Gaussian elimination with partial pivoting.
+/// `a` is a flattened n x n row-major matrix (mutated in place).
+fn solve_linear(n: u64, mut a: Vec<f64>, mut b: Vec<f64>) -> Vec<f64> {
+    let col = 0u64
+    while col < n {
+        let pivot = col
+        let best = abs_f64(a[col * n + col])
+        let r = col + 1u64
+        while r < n {
+            let v = abs_f64(a[r * n + col])
+            if v > best {
+                best = v
+                pivot = r
+            }
+            r = r + 1u64
+        }
+        if best < 1e-12 {
+            a[col * n + col] = 1e-6
+        } else if pivot != col {
+            let c = col
+            while c < n {
+                let tmp = a[col * n + c]
+                a[col * n + c] = a[pivot * n + c]
+                a[pivot * n + c] = tmp
+                c = c + 1u64
+            }
+            let tmp_b = b[col]
+            b[col] = b[pivot]
+            b[pivot] = tmp_b
+        }
+
+        let diag = a[col * n + col]
+        let r2 = col + 1u64
+        while r2 < n {
+            let factor = a[r2 * n + col] / diag
+            a[r2 * n + col] = 0.0
+            let c2 = col + 1u64
+            while c2 < n {
+                a[r2 * n + c2] = a[r2 * n + c2] - factor * a[col * n + c2]
+                c2 = c2 + 1u64
+            }
+            b[r2] = b[r2] - factor * b[col]
+            r2 = r2 + 1u64
+        }
+        col = col + 1u64
+    }
+
+    let x = Vec.filled<f64>(n, 0.0)
+    let k = n
+    while k > 0u64 {
+        let i = k - 1u64
+        let sum = b[i]
+        let j = i + 1u64
+        while j < n {
+            sum = sum - a[i * n + j] * x[j]
+            j = j + 1u64
+        }
+        let d = a[i * n + i]
+        x[i] = if abs_f64(d) < 1e-12 { 0.0 } else { sum / d }
+        k = k - 1u64
+    }
+    x
+}
+
+/// Fits y = beta_0 + sum_{j in active} beta_j * X_{t,j} with mild ridge regularization
+/// and clamps negative channel coefficients to 0 by dropping & refitting.
+fn fit_nnls_ridge(y: [f64], cols: Vec<Vec<f64>>) -> Vec<f64> {
+    let n_rows = y.len()
+    let n_ch = cols.len()
+    let active = Vec.filled<bool>(n_ch, true)
+    let coeffs = Vec.filled<f64>(n_ch + 1u64, 0.0)
+
+    let iter = 0u64
+    while iter <= n_ch {
+        let active_idx = Vec.new<u64>()
+        let j = 0u64
+        while j < n_ch {
+            if active[j] {
+                active_idx.push(j)
+            }
+            j = j + 1u64
+        }
+        let p = active_idx.len() + 1u64
+        let xtx = Vec.filled<f64>(p * p, 0.0)
+        let xty = Vec.filled<f64>(p, 0.0)
+
+        let t = 0u64
+        while t < n_rows {
+            let row = Vec.with_capacity<f64>(p)
+            row.push(1.0)
+            let ai = 0u64
+            while ai < active_idx.len() {
+                row.push(cols[active_idx[ai]][t])
+                ai = ai + 1u64
+            }
+            let r = 0u64
+            while r < p {
+                xty[r] = xty[r] + row[r] * y[t]
+                let c = 0u64
+                while c < p {
+                    xtx[r * p + c] = xtx[r * p + c] + row[r] * row[c]
+                    c = c + 1u64
+                }
+                r = r + 1u64
+            }
+            t = t + 1u64
+        }
+
+        // Mild ridge on channel weights (not intercept) for stability on collinear spend.
+        let r_reg = 1u64
+        while r_reg < p {
+            xtx[r_reg * p + r_reg] = xtx[r_reg * p + r_reg] + 0.05
+            r_reg = r_reg + 1u64
+        }
+
+        let beta = solve_linear(p, mut xtx, mut xty)
+
+        // Check for negative channel weights; drop the most negative and refit.
+        let worst_pos = 0u64
+        let worst_val = 0.0
+        let found_neg = false
+        let bi = 1u64
+        while bi < p {
+            if beta[bi] < worst_val {
+                worst_val = beta[bi]
+                worst_pos = active_idx[bi - 1u64]
+                found_neg = true
+            }
+            bi = bi + 1u64
+        }
+
+        coeffs = Vec.filled<f64>(n_ch + 1u64, 0.0)
+        coeffs[0] = beta[0]
+        let bi2 = 1u64
+        while bi2 < p {
+            coeffs[active_idx[bi2 - 1u64] + 1u64] = if beta[bi2] < 0.0 { 0.0 } else { beta[bi2] }
+            bi2 = bi2 + 1u64
+        }
+
+        if !found_neg {
+            return coeffs
+        }
+        active[worst_pos] = false
+        iter = iter + 1u64
+    }
+    coeffs
+}
+
+/// Optimal allocation via exact KKT water-filling for
+///   maximize   sum_i beta_i * x_i / (x_i + k_i)
+///   subject to x_i >= 0, sum_i x_i = total_budget
+fn optimize_budget(betas: [f64], ks: [f64], total_budget: f64) -> Vec<f64> {
+    let n = betas.len()
+    let alloc = Vec.filled<f64>(n, 0.0)
+    if n == 0u64 || total_budget <= 0.0 {
+        return alloc
+    }
+
+    let max_marg = 0.0
+    let i = 0u64
+    while i < n {
+        if betas[i] > 0.0 && ks[i] > 0.0 {
+            let m = betas[i] / ks[i]
+            if m > max_marg {
+                max_marg = m
+            }
+        }
+        i = i + 1u64
+    }
+
+    if max_marg <= 0.0 {
+        let eq = total_budget / n.to_f64()
+        let j = 0u64
+        while j < n {
+            alloc[j] = eq
+            j = j + 1u64
+        }
+        return alloc
+    }
+
+    // Marginal return at x_i is beta_i * k_i / (x_i + k_i)^2.
+    // Solving for x_i(mu) = max(0, sqrt(beta_i * k_i / mu) - k_i).
+    let lo = 1e-12
+    let hi = max_marg
+    let iter = 0u64
+    while iter < 80u64 {
+        let mid = 0.5 * (lo + hi)
+        let sum = 0.0
+        let c = 0u64
+        while c < n {
+            if betas[c] > 0.0 && ks[c] > 0.0 {
+                let x = sqrt_f64(betas[c] * ks[c] / mid) - ks[c]
+                if x > 0.0 {
+                    sum = sum + x
+                }
+            }
+            c = c + 1u64
+        }
+        if sum > total_budget {
+            lo = mid
+        } else {
+            hi = mid
+        }
+        iter = iter + 1u64
+    }
+
+    let mu = 0.5 * (lo + hi)
+    let total = 0.0
+    let c2 = 0u64
+    while c2 < n {
+        if betas[c2] > 0.0 && ks[c2] > 0.0 {
+            let x = sqrt_f64(betas[c2] * ks[c2] / mu) - ks[c2]
+            if x > 0.0 {
+                alloc[c2] = x
+                total = total + x
+            }
+        }
+        c2 = c2 + 1u64
+    }
+
+    // Normalize tiny floating residual.
+    if total > 0.0 {
+        let scale = total_budget / total
+        let c3 = 0u64
+        while c3 < n {
+            alloc[c3] = alloc[c3] * scale
+            c3 = c3 + 1u64
+        }
+    }
+    alloc
+}
+
+pub fn validate_project(p: MmmProject) fails { std.Malformed } {
+    if p.sales.len() < 3u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    if p.channels.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let t = p.sales.len()
+    let i = 0u64
+    while i < p.channels.len() {
+        if p.channels[i].spend.len() != t {
+            fail std.Malformed { at: i }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn parse_project(json_text: str) -> MmmProject fails { std.json.Bad, std.Malformed } {
+    let p = std.json.decode<MmmProject>(json_text)?
+    validate_project(p)?
+    p
+}
+
+pub fn default_next_budget(p: MmmProject) -> f64 {
+    if p.next_budget > 0.0 {
+        return p.next_budget
+    }
+    let t = p.sales.len()
+    if t == 0u64 {
+        return 0.0
+    }
+    let total = 0.0
+    let c = 0u64
+    while c < p.channels.len() {
+        let i = 0u64
+        while i < p.channels[c].spend.len() {
+            total = total + p.channels[c].spend[i]
+            i = i + 1u64
+        }
+        c = c + 1u64
+    }
+    total / t.to_f64()
+}
+
+pub fn fit_and_optimize(p: MmmProject, target_budget: f64) -> MmmReport fails { std.Malformed } {
+    validate_project(p)?
+    let t_len = p.sales.len()
+    let n_ch = p.channels.len()
+
+    let sat_cols = Vec.with_capacity<Vec<f64>>(n_ch)
+    let ks = Vec.with_capacity<f64>(n_ch)
+    let spend_totals = Vec.with_capacity<f64>(n_ch)
+
+    let c = 0u64
+    while c < n_ch {
+        let ad = adstock_series(p.channels[c].spend.view_of(), p.channels[c].adstock_rate)
+        let k = mean_positive(ad.view_of())
+        let sat = Vec.with_capacity<f64>(t_len)
+        let stot = 0.0
+        let t = 0u64
+        while t < t_len {
+            sat.push(hill_saturate(ad[t], k))
+            stot = stot + p.channels[c].spend[t]
+            t = t + 1u64
+        }
+        sat_cols.push(move sat)
+        ks.push(k)
+        spend_totals.push(stot)
+        c = c + 1u64
+    }
+
+    let coeffs = fit_nnls_ridge(p.sales.view_of(), sat_cols)
+    let intercept = coeffs[0]
+    let betas = Vec.with_capacity<f64>(n_ch)
+    let c_b = 0u64
+    while c_b < n_ch {
+        betas.push(coeffs[c_b + 1u64])
+        c_b = c_b + 1u64
+    }
+
+    // Recompute saturated columns for predictions & contributions
+    let total_sales = 0.0
+    let total_spend = 0.0
+    let baseline_total = intercept * t_len.to_f64()
+    let ch_contribs = Vec.filled<f64>(n_ch, 0.0)
+    let predicted = Vec.with_capacity<f64>(t_len)
+
+    let ci = 0u64
+    while ci < n_ch {
+        total_spend = total_spend + spend_totals[ci]
+        ci = ci + 1u64
+    }
+
+    let t2 = 0u64
+    while t2 < t_len {
+        total_sales = total_sales + p.sales[t2]
+        let pred = intercept
+        let c2 = 0u64
+        while c2 < n_ch {
+            let ad = adstock_series(p.channels[c2].spend.view_of(), p.channels[c2].adstock_rate)
+            let contrib_t = betas[c2] * hill_saturate(ad[t2], ks[c2])
+            ch_contribs[c2] = ch_contribs[c2] + contrib_t
+            pred = pred + contrib_t
+            c2 = c2 + 1u64
+        }
+        predicted.push(pred)
+        t2 = t2 + 1u64
+    }
+
+    let mean_sales = total_sales / t_len.to_f64()
+    let ss_res = 0.0
+    let ss_tot = 0.0
+    let t3 = 0u64
+    while t3 < t_len {
+        let e = p.sales[t3] - predicted[t3]
+        ss_res = ss_res + e * e
+        let d = p.sales[t3] - mean_sales
+        ss_tot = ss_tot + d * d
+        t3 = t3 + 1u64
+    }
+    let r2 = if ss_tot <= 1e-12 { 1.0 } else { 1.0 - ss_res / ss_tot }
+    let rmse = sqrt_f64(ss_res / t_len.to_f64())
+
+    let current_budget = total_spend / t_len.to_f64()
+    let next_budget = if target_budget > 0.0 { target_budget } else { current_budget }
+    let opt_alloc = optimize_budget(betas.view_of(), ks.view_of(), next_budget)
+
+    let current_expected = intercept
+    let optimal_expected = intercept
+    let results = Vec.with_capacity<ChannelResult>(n_ch)
+    let c3 = 0u64
+    while c3 < n_ch {
+        let avg_sp = spend_totals[c3] / t_len.to_f64()
+        let opt_sp = opt_alloc[c3]
+        let cur_p = betas[c3] * hill_saturate(avg_sp, ks[c3])
+        let opt_p = betas[c3] * hill_saturate(opt_sp, ks[c3])
+        current_expected = current_expected + cur_p
+        optimal_expected = optimal_expected + opt_p
+
+        let sp_share = if total_spend > 0.0 { (spend_totals[c3] / total_spend) * 100.0 } else { 0.0 }
+        let ct_share = if total_sales > 0.0 { (ch_contribs[c3] / total_sales) * 100.0 } else { 0.0 }
+        let opt_share = if next_budget > 0.0 { (opt_sp / next_budget) * 100.0 } else { 0.0 }
+        let roi = if spend_totals[c3] > 0.0 { ch_contribs[c3] / spend_totals[c3] } else { 0.0 }
+
+        results.push(ChannelResult {
+            name: p.channels[c3].name.clone()
+            adstock_rate: p.channels[c3].adstock_rate
+            half_saturation: ks[c3]
+            beta: betas[c3]
+            total_spend: spend_totals[c3]
+            avg_spend: avg_sp
+            spend_share: sp_share
+            contribution: ch_contribs[c3]
+            contribution_share: ct_share
+            roi: roi
+            optimal_spend: opt_sp
+            optimal_share: opt_share
+            delta_spend: opt_sp - avg_sp
+            predicted_sales: opt_p
+        })
+        c3 = c3 + 1u64
+    }
+
+    let lift = optimal_expected - current_expected
+    let lift_pct = if current_expected > 0.0 { (lift / current_expected) * 100.0 } else { 0.0 }
+    let base_share = if total_sales > 0.0 { (baseline_total / total_sales) * 100.0 } else { 0.0 }
+
+    MmmReport {
+        project_name: p.name.clone()
+        currency: p.currency.clone()
+        num_periods: t_len
+        intercept: intercept
+        baseline_total: baseline_total
+        baseline_share: base_share
+        total_sales: total_sales
+        total_spend: total_spend
+        r_squared: r2
+        rmse: rmse
+        current_budget: current_budget
+        next_budget: next_budget
+        current_expected_sales: current_expected
+        optimal_expected_sales: optimal_expected
+        expected_lift: lift
+        expected_lift_pct: lift_pct
+        channels: move results
+        predicted_series: move predicted
+    }
+}
+
+pub fn round_i64(x: f64) -> i64 {
+    if x >= 0.0 { (x + 0.5).to_i64() } else { (x - 0.5).to_i64() }
+}
+
+pub fn format_int_commas(n: i64) -> str {
+    let neg = n < 0
+    let abs_n = if neg { -n } else { n }
+    let raw = "${abs_n}"
+    let len = raw.len()
+    let out = if neg { "-" } else { "" }
+    let i = 0u64
+    while i < len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            out.push(",")
+        }
+        out.push(raw[i..(i + 1u64)])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn format_money(currency: str, amount: f64) -> str {
+    let r = round_i64(amount)
+    if r < 0 {
+        "-${currency}${format_int_commas(-r)}"
+    } else {
+        "${currency}${format_int_commas(r)}"
+    }
+}
+
+pub fn format_signed_money(currency: str, amount: f64) -> str {
+    let r = round_i64(amount)
+    if r > 0 {
+        "+${currency}${format_int_commas(r)}"
+    } else if r < 0 {
+        "-${currency}${format_int_commas(-r)}"
+    } else {
+        "${currency}0"
+    }
+}
+
+pub fn format_dec2(v: f64) -> str {
+    let scaled = round_i64(v * 100.0)
+    let neg = scaled < 0
+    let abs_s = if neg { -scaled } else { scaled }
+    let whole = abs_s / 100
+    let frac = abs_s % 100
+    let frac_str = if frac < 10 { "0${frac}" } else { "${frac}" }
+    if neg { "-${whole}.${frac_str}" } else { "${whole}.${frac_str}" }
+}
+
+pub fn format_pct(v: f64) -> str {
+    let scaled = round_i64(v * 10.0)
+    let neg = scaled < 0
+    let abs_s = if neg { -scaled } else { scaled }
+    let whole = abs_s / 10
+    let frac = abs_s % 10
+    if neg { "-${whole}.${frac}%" } else { "${whole}.${frac}%" }
+}
